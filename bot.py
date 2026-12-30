@@ -99,6 +99,15 @@ def place_slice(api_key, commit8, base, signed_usd):
                 continue
             print(f"  refused {base}: {problem}", file=sys.stderr)
             return False
+        except Exception as problem:  # transport gave up after retries
+            if attempt < 3:
+                print(f"  transport error on {base}: {problem}; retrying",
+                      file=sys.stderr)
+                time.sleep(5 * (attempt + 1))
+                continue
+            print(f"  giving up on {base} this run: {problem}",
+                  file=sys.stderr)
+            return False
         status = accepted.get("order", {}).get("status")
         print(f"  {body['side']} ${body['notional']} {base} -> {status}")
         return True

@@ -1,15 +1,19 @@
 """Thin predicted.gg HTTP client shared by bot.py and bind.py.
 
-Only the calls this strategy needs: read the account, read positions, and
-place tagged market orders. The API key arrives through the environment
-(CT_API_KEY) and is never written to disk or printed.
+Transport is a fresh curl process per request: the venue edge
+truncates chunked responses on long-lived Python HTTP connections
+(http.client.IncompleteRead killed the first aggressive build runs
+after a handful of orders), while curl --http1.1 reads the same
+responses reliably. Only the calls this strategy needs are wrapped:
+read the account, read positions, place tagged market orders. The
+API key arrives through the environment (CT_API_KEY), is passed to
+curl as a header argument, and is never written to disk or printed.
 """
 
 import itertools
 import json
+import subprocess
 import time
-import urllib.error
-import urllib.request
 
 BASE_URL = "https://predicted.gg"
 _counter = itertools.count(int(time.time()))
@@ -23,35 +27,41 @@ class VenueError(RuntimeError):
 
 
 def request(method, path, api_key, payload=None, timeout=45):
-    data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(
-        BASE_URL + path,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-    )
-    # The venue occasionally truncates a chunked response; a short retry
-    # recovers reads, and order placement is idempotent by client_order_id,
-    # so retrying a POST with the same body cannot double-fill.
+    """Send one JSON request and return the decoded response body.
+
+    Retries transport failures and 429/503 with the identical body:
+    order placement is idempotent by client_order_id, so a retried
+    POST cannot double-fill even if the first attempt was accepted
+    and only its response was lost.
+    """
+    command = ["curl", "-sS", "--http1.1", "-m", str(timeout),
+               "-X", method, "-H", f"Authorization: Bearer {api_key}"]
+    if payload is not None:
+        command += ["-H", "Content-Type: application/json",
+                    "-d", json.dumps(payload)]
+    command += ["-w", "\n%{http_code}", BASE_URL + path]
     last = None
-    for attempt in range(3):
+    for attempt in range(4):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode())
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode(errors="replace")
-            if exc.code not in (429, 503):
-                raise VenueError(exc.code, body) from exc
-            last = VenueError(exc.code, body)
-        except Exception as exc:  # IncompleteRead, timeout, reset
-            last = exc
-        time.sleep(2 * (attempt + 1))
+            raw = subprocess.check_output(
+                command, stderr=subprocess.STDOUT).decode("utf-8")
+        except subprocess.CalledProcessError as failure:
+            last = VenueError(0, failure.output.decode(
+                "utf-8", "replace").strip())
+            time.sleep(2 * (attempt + 1))
+            continue
+        body, _, code = raw.rpartition("\n")
+        status = int(code) if code.strip().isdigit() else 0
+        if status == 200:
+            return json.loads(body)
+        last = VenueError(status, body)
+        if status not in (429, 503):
+            raise last
+        time.sleep(3 * (attempt + 1))
     raise last
 
 
 def order_tag(commit8):
-    """Race tag mf1.<commit8>.<n> with a process-unique counter."""
-    return f"mf1.{commit8}.{next(_counter)}"
+    """Race tag mf1.<commit8>.<n>, unique across rapid restarts."""
+    stamp = int(time.time() * 1000) % 100_000_000
+    return f"mf1.{commit8}.{stamp}{next(_counter) % 1000:03d}"
