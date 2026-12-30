@@ -52,7 +52,7 @@ def request(method, path, api_key, payload=None, timeout=45):
             continue
         body, _, code = raw.rpartition("\n")
         status = int(code) if code.strip().isdigit() else 0
-        if status == 200:
+        if 200 <= status < 300:  # order placement answers 202
             return json.loads(body)
         last = VenueError(status, body)
         if status not in (429, 503):
